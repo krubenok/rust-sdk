@@ -19,6 +19,8 @@ pub mod router;
 pub mod skill_catalog;
 pub mod tool;
 pub mod tool_name_validation;
+#[cfg(feature = "typed-results")]
+mod typed_results;
 pub mod wrapper;
 
 /// SEP-2663: gate `tasks/*` methods on the client's declared tasks-extension
@@ -127,6 +129,17 @@ pub(crate) fn validate_request_meta<S: Service<RoleServer>>(
     let requested_version = context.meta.protocol_version();
     if let Some(requested_version) = requested_version.as_ref() {
         let supported_versions = service.supported_protocol_versions();
+        #[cfg(feature = "typed-results")]
+        if let Some(pinned) = context.peer.inline_protocol_version()
+            && pinned != requested_version
+            && (pinned == &ProtocolVersion::V_2027_03_30
+                || requested_version == &ProtocolVersion::V_2027_03_30)
+        {
+            return Err(McpError::unsupported_protocol_version(
+                requested_version.clone(),
+                std::slice::from_ref(pinned),
+            ));
+        }
         if !supported_versions.contains(requested_version) {
             return Err(McpError::unsupported_protocol_version(
                 requested_version.clone(),
@@ -303,12 +316,26 @@ impl<H: ServerHandler> Service<RoleServer> for H {
                 let client_declared_tasks = context
                     .client_capabilities()
                     .is_some_and(|caps| caps.supports_tasks());
+                #[cfg(feature = "typed-results")]
+                let projection = typed_results::Projection::prepare(
+                    self,
+                    &request.params,
+                    protocol_version.as_ref(),
+                )?;
+                #[cfg(feature = "typed-results")]
+                if let Some(error) = projection.argument_error(&request.params)? {
+                    return Ok(ServerResult::TypedToolResult(error));
+                }
                 // Chained rather than `?`, so handler errors still reach the
                 // protocol-version shaping below (SEP-2164 remap).
                 self.call_tool(request.params, context)
                     .await
                     .and_then(|response| {
                         reject_undeclared_task(&response, client_declared_tasks)?;
+                        #[cfg(feature = "typed-results")]
+                        if let CallToolResponse::Complete(reply) = response {
+                            return projection.complete(reply);
+                        }
                         Ok(ServerResult::from(response))
                     })
             }
@@ -376,6 +403,13 @@ impl<H: ServerHandler> Service<RoleServer> for H {
                     .map(ServerResult::ListResourcesResult)
             }
         };
+        #[cfg(feature = "typed-results")]
+        let result = result.and_then(|mut result| {
+            if let ServerResult::ListToolsResult(page) = &mut result {
+                typed_results::project_listing(self, page, protocol_version.as_ref())?;
+            }
+            Ok(result)
+        });
         shape_result_for_protocol_version(result, protocol_version.as_ref())
     }
 
@@ -499,8 +533,9 @@ macro_rules! server_handler_methods {
         }
         /// Return the protocol versions supported by this server.
         ///
-        /// Defaults to every version this SDK knows. Override it to narrow the
-        /// set to the revisions the server actually implements: the returned
+        /// Defaults to released revisions. With the `typed-results` feature,
+        /// explicitly include `2027-03-30` after reviewing your tool outputs.
+        /// Override this method to select the revisions to serve. The returned
         /// list is advertised by [`Self::discover`], bounds what `initialize`
         /// negotiation may agree to, and is what per-request versions are
         /// validated against.
@@ -509,8 +544,15 @@ macro_rules! server_handler_methods {
         /// [`ProtocolVersion::known_up_to`] rather than filtering
         /// [`ProtocolVersion::KNOWN_VERSIONS`] by hand.
         fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
-            Cow::Borrowed(ProtocolVersion::KNOWN_VERSIONS)
+            Cow::Borrowed(ProtocolVersion::known_up_to(&ProtocolVersion::LATEST))
         }
+
+        /// Set local schema validation budgets and optional result limits.
+        #[cfg(feature = "typed-results")]
+        fn typed_result_limits(&self) -> TypedResultLimits {
+            TypedResultLimits::default()
+        }
+
         /// Return this server's discovery information.
         fn discover(
             &self,
@@ -687,8 +729,10 @@ macro_rules! server_handler_methods {
         }
         /// Get a tool definition by name.
         ///
-        /// The default implementation returns `None`, which bypasses validation.
-        /// When using `#[tool_handler]`, this method is automatically implemented.
+        /// On released revisions the default `None` bypasses validation. On
+        /// `2027-03-30` the SDK uses this definition to validate the call and
+        /// treats `None` as an unknown tool. Use the same definition as
+        /// [`Self::list_tools`]. The `#[tool_handler]` macro supplies this method.
         fn get_tool(&self, _name: &str) -> Option<Tool> {
             None
         }
@@ -858,6 +902,11 @@ macro_rules! impl_server_handler_for_wrapper {
 
             fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
                 (**self).supported_protocol_versions()
+            }
+
+            #[cfg(feature = "typed-results")]
+            fn typed_result_limits(&self) -> TypedResultLimits {
+                (**self).typed_result_limits()
             }
 
             fn discover(

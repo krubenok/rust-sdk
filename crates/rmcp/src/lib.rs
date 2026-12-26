@@ -10,6 +10,8 @@ mod time;
 pub mod model;
 #[cfg(any(feature = "client", feature = "server"))]
 pub mod service;
+#[cfg(all(feature = "typed-results", any(feature = "client", feature = "server")))]
+mod typed_results;
 #[cfg(feature = "client")]
 pub use handler::client::ClientHandler;
 #[cfg(feature = "server")]

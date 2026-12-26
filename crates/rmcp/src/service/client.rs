@@ -1,6 +1,8 @@
 // Sampling/Roots/Logging are SEP-2577-deprecated; internal references are expected.
 #![expect(deprecated)]
 pub(super) mod cache;
+#[cfg(feature = "typed-results")]
+mod typed_results;
 
 use std::{
     borrow::Cow,
@@ -47,6 +49,14 @@ use crate::{
     },
     transport::DynamicTransportError,
 };
+
+// One per logical tool call. Keep the snapshot across input rounds.
+struct ToolValidation {
+    #[cfg(feature = "typed-results")]
+    pinned: Option<crate::typed_results::PreparedTool>,
+    #[cfg(feature = "typed-results")]
+    render: bool,
+}
 
 /// Recover the error discarded by the untagged result enum using the type
 /// expected by this call. Only the fallback variant still has the original JSON.
@@ -484,6 +494,11 @@ impl ServiceRole for RoleClient {
                 .map(|info| &info.protocol_version),
             peer.client_request_metadata.get().is_some(),
         )
+    }
+
+    #[cfg(feature = "typed-results")]
+    fn is_tool_call(request: &Self::Req) -> bool {
+        request.method() == "tools/call"
     }
 
     fn is_subscription_request(request: &Self::Req) -> bool {
@@ -1203,6 +1218,14 @@ where
     let id_provider = &peer.request_id_provider;
     let mut attempted = Vec::new();
     let mut candidate = preferred_versions[0].clone();
+    // Older HTTP transports may reject a future header before discovery.
+    // Probe at July when possible and still select in client preference order.
+    #[cfg(feature = "typed-results")]
+    if candidate == ProtocolVersion::V_2027_03_30
+        && preferred_versions.contains(&ProtocolVersion::V_2026_07_28)
+    {
+        candidate = ProtocolVersion::V_2026_07_28;
+    }
     loop {
         attempted.push(candidate.clone());
 
@@ -1340,6 +1363,8 @@ fn is_stale_fallback_eligible(error: &ServiceError) -> bool {
     match error {
         ServiceError::TransportClosed | ServiceError::Timeout { .. } => true,
         ServiceError::TransportSend(_) => !is_auth_transport_error(error),
+        #[cfg(feature = "typed-results")]
+        ServiceError::ToolExecution(_) | ServiceError::TypedResult(_) => false,
         ServiceError::McpError(_)
         | ServiceError::UnexpectedResponse
         | ServiceError::ResponseDecode { .. }
@@ -1693,12 +1718,28 @@ impl Peer<RoleClient> {
         request: ClientRequest,
     ) -> Result<ServerResult, ServiceError> {
         let handle = self
-            .send_request_with_option(request, PeerRequestOptions::no_options())
+            .send_request_with_option_and_subscription(
+                request,
+                PeerRequestOptions::no_options(),
+                None,
+            )
             .await?;
         let mut guard = AbandonedRequestGuard::new(self, handle.id.clone());
         let result = handle.await_response().await;
         guard.disarm();
         result
+    }
+
+    async fn chat_validation(
+        &self,
+        _params: &CallToolRequestParams,
+    ) -> Result<ToolValidation, ServiceError> {
+        Ok(ToolValidation {
+            #[cfg(feature = "typed-results")]
+            pinned: self.pin_tool(_params, None).await?,
+            #[cfg(feature = "typed-results")]
+            render: true,
+        })
     }
 
     /// Send one `tools/call` request and return either a final result or an MRTR
@@ -1707,6 +1748,15 @@ impl Peer<RoleClient> {
         &self,
         params: CallToolRequestParams,
     ) -> Result<CallToolResponse, ServiceError> {
+        let validation = self.chat_validation(&params).await?;
+        Self::tool_response(self.tool_round(params, &validation).await?)
+    }
+
+    async fn tool_round(
+        &self,
+        params: CallToolRequestParams,
+        _validation: &ToolValidation,
+    ) -> Result<ServerResult, ServiceError> {
         let result = self
             .send_request_cancel_on_drop(ClientRequest::CallToolRequest(CallToolRequest {
                 method: Default::default(),
@@ -1714,7 +1764,33 @@ impl Peer<RoleClient> {
                 extensions: Default::default(),
             }))
             .await?;
+        #[cfg(feature = "typed-results")]
+        let mut result = result;
+        #[cfg(feature = "typed-results")]
+        if let Some(pinned) = &_validation.pinned {
+            match &mut result {
+                ServerResult::TypedToolResult(reply) => {
+                    pinned.validate(reply, _validation.render)?
+                }
+                ServerResult::InputRequiredResult(_) | ServerResult::CreateTaskResult(_) => {}
+                _ => {
+                    return Err(
+                        crate::model::TypedResultError::Invalid("expected a typed result").into(),
+                    );
+                }
+            }
+        } else if matches!(result, ServerResult::TypedToolResult(_)) {
+            return Err(ServiceError::UnexpectedResponse);
+        }
+        Ok(result)
+    }
+
+    fn tool_response(result: ServerResult) -> Result<CallToolResponse, ServiceError> {
         match result {
+            #[cfg(feature = "typed-results")]
+            ServerResult::TypedToolResult(reply) => {
+                Ok(CallToolResponse::Complete(reply.into_chat()))
+            }
             ServerResult::CallToolResult(result) => Ok(CallToolResponse::Complete(result)),
             ServerResult::InputRequiredResult(result) => {
                 Ok(CallToolResponse::InputRequired(result))
@@ -2178,6 +2254,12 @@ impl Peer<RoleClient> {
         };
         match result {
             ServerResult::ListToolsResult(result) => {
+                #[cfg(feature = "typed-results")]
+                if self.uses_typed_results() {
+                    for tool in &result.tools {
+                        crate::typed_results::check_definition(tool)?;
+                    }
+                }
                 self.cache_result(
                     Some(cache_key),
                     result.ttl_ms,
@@ -2569,25 +2651,35 @@ where
     /// errors are propagated.
     pub async fn call_tool_with_mrtr_max_rounds(
         &self,
-        mut params: CallToolRequestParams,
+        params: CallToolRequestParams,
         max_rounds: usize,
     ) -> Result<CallToolResult, ServiceError> {
+        let validation = self.peer.chat_validation(&params).await?;
+        let result = self.tool_result(params, max_rounds, validation).await?;
+        match Peer::<RoleClient>::tool_response(result)? {
+            CallToolResponse::Complete(result) => Ok(result),
+            // Use call_tool_once and tasks/get to handle task receipts.
+            _ => Err(ServiceError::UnexpectedResponse),
+        }
+    }
+
+    async fn tool_result(
+        &self,
+        mut params: CallToolRequestParams,
+        max_rounds: usize,
+        validation: ToolValidation,
+    ) -> Result<ServerResult, ServiceError> {
         let mut state_only_rounds = 0usize;
         for round in 0..max_rounds {
-            match self.peer.call_tool_once(params.clone()).await? {
-                CallToolResponse::Complete(result) => return Ok(result),
-                CallToolResponse::InputRequired(result) => {
-                    let (input_responses, request_state) = self
-                        .prepare_mrtr_retry(result, &mut state_only_rounds, round, max_rounds)
-                        .await?;
-                    params.input_responses = input_responses;
-                    params.request_state = request_state;
-                }
-                // SEP-2663: this helper does not drive the task polling
-                // lifecycle. Callers that declare the tasks extension
-                // capability should use `call_tool_once` and poll `tasks/get`.
-                CallToolResponse::Task(_) => return Err(ServiceError::UnexpectedResponse),
-            }
+            let result = self.peer.tool_round(params.clone(), &validation).await?;
+            let ServerResult::InputRequiredResult(result) = result else {
+                return Ok(result);
+            };
+            let (input_responses, request_state) = self
+                .prepare_mrtr_retry(result, &mut state_only_rounds, round, max_rounds)
+                .await?;
+            params.input_responses = input_responses;
+            params.request_state = request_state;
         }
         Err(ServiceError::InputRequiredRoundsExceeded { max_rounds })
     }

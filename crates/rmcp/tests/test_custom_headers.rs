@@ -872,7 +872,16 @@ fn test_protocol_version_utilities() {
     assert_eq!(ProtocolVersion::V_2025_03_26.as_str(), "2025-03-26");
     assert_eq!(ProtocolVersion::V_2024_11_05.as_str(), "2024-11-05");
 
-    assert_eq!(ProtocolVersion::KNOWN_VERSIONS.len(), 5);
+    assert_eq!(
+        ProtocolVersion::KNOWN_VERSIONS.len(),
+        if cfg!(feature = "typed-results") {
+            6
+        } else {
+            5
+        }
+    );
+    #[cfg(feature = "typed-results")]
+    assert!(ProtocolVersion::KNOWN_VERSIONS.contains(&ProtocolVersion::V_2027_03_30));
     assert!(ProtocolVersion::KNOWN_VERSIONS.contains(&ProtocolVersion::V_2024_11_05));
     assert!(ProtocolVersion::KNOWN_VERSIONS.contains(&ProtocolVersion::V_2025_03_26));
     assert!(ProtocolVersion::KNOWN_VERSIONS.contains(&ProtocolVersion::V_2025_06_18));
