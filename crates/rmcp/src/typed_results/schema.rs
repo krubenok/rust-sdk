@@ -31,6 +31,16 @@ fn content_schema(inline: bool) -> Value {
         .with_transform(RecursiveTransform(|schema: &mut schemars::Schema| {
             schema.remove("format");
             schema.remove("description");
+            // Only SDK block definitions constrain these fields. Match full
+            // base64 quanta and one optional final, possibly unpadded quantum.
+            // This regular pattern needs no backtracking or decoded buffer.
+            if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+                for name in ["data", "blob"] {
+                    if let Some(field) = props.get_mut(name) {
+                        field["pattern"] = json!(r"^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}(?:==)?|[A-Za-z0-9+/]{3}=?)?$");
+                    }
+                }
+            }
             // Optional block fields are omitted on the wire. Schemars also
             // allows null for Option<T>, which these MCP fields do not.
             if let Some(types) = schema.get_mut("type").and_then(Value::as_array_mut) {

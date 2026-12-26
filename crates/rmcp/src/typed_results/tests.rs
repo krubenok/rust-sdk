@@ -185,3 +185,36 @@ fn legacy_projection_inlines_only_mcp_refs_and_rebases_local_pointers() {
     ));
     assert!(!validator.is_valid(&json!({"result":[{"type":"image"}]})));
 }
+
+#[test]
+fn base64_is_checked_only_for_mcp_blocks_in_both_directions() {
+    let limits = Limits::default();
+    let domain = tool(object!({}), limits).unwrap();
+    let mixed = tool(object!({"$ref":"urn:mcp:content-block"}), limits).unwrap();
+    for (name, block) in [
+        (
+            "urn:mcp:image",
+            json!({"type":"image","mimeType":"image/png","data":"%%%"}),
+        ),
+        (
+            "urn:mcp:audio",
+            json!({"type":"audio","mimeType":"audio/wav","data":"AA=A"}),
+        ),
+        (
+            "urn:mcp:embedded-resource",
+            json!({"type":"resource","resource":{"uri":"file:///a","blob":"A"}}),
+        ),
+    ] {
+        let reference = object!({"$ref":name});
+        let input = Schema::compile(&reference, None, true, &limits).unwrap();
+        assert!(input.check(&block, "input").is_err());
+        let response = json!({"result":block,"resultSchema":{}});
+        validate(&domain, response.clone()).unwrap();
+        assert!(validate(&mixed, response).is_err());
+        assert!(validate(&domain, json!({"result":block,"resultSchema":reference})).is_err());
+    }
+    let large = "YQAB".repeat(262_144);
+    let response =
+        json!({"result":{"type":"image","mimeType":"image/png","data":large},"resultSchema":{}});
+    validate(&mixed, response).unwrap();
+}

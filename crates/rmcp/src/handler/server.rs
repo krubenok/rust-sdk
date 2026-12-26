@@ -177,18 +177,56 @@ pub(crate) fn validate_request_meta<S: Service<RoleServer>>(
     Ok(requires_request_metadata)
 }
 
-/// SEP-2663: a client that did not declare the tasks capability cannot parse
-/// a task handle, so a handler that returns one anyway is refused.
-pub(crate) fn reject_undeclared_task(
-    response: &CallToolResponse,
-    client_declared_tasks: bool,
-) -> Result<(), McpError> {
+// Both ServerHandler and a Router with its own registered tools dispatch
+// through here. Always resolve the definition from the same route as the call.
+async fn dispatch_tool<F>(
+    _handler: &impl ServerHandler,
+    params: CallToolRequestParams,
+    context: RequestContext<RoleServer>,
+    _lookup: impl FnOnce(&str) -> Option<Tool>,
+    call: impl FnOnce(CallToolRequestParams, RequestContext<RoleServer>) -> F,
+) -> Result<ServerResult, McpError>
+where
+    F: Future<Output = Result<CallToolResponse, McpError>>,
+{
+    #[cfg(feature = "typed-results")]
+    let projection = typed_results::Projection::prepare(
+        _handler,
+        &params,
+        context.protocol_version().as_ref(),
+        _lookup,
+    )?;
+    #[cfg(feature = "typed-results")]
+    if let Some(error) = projection.argument_error(&params)? {
+        return Ok(ServerResult::TypedToolResult(error));
+    }
+    let client_declared_tasks = context
+        .client_capabilities()
+        .is_some_and(|caps| caps.supports_tasks());
+    let response = call(params, context).await?;
+    // SEP-2663: a client that did not declare tasks cannot parse a receipt.
     if matches!(response, CallToolResponse::Task(_)) && !client_declared_tasks {
         return Err(McpError::missing_required_client_capability(
             ClientCapabilities::builder().enable_tasks().build(),
         ));
     }
-    Ok(())
+    #[cfg(feature = "typed-results")]
+    if let CallToolResponse::Complete(reply) = response {
+        return projection.complete(reply);
+    }
+    Ok(ServerResult::from(response))
+}
+
+fn tool_listing(
+    _handler: &impl ServerHandler,
+    page: ListToolsResult,
+    _version: Option<&ProtocolVersion>,
+) -> Result<ServerResult, McpError> {
+    #[cfg(feature = "typed-results")]
+    let mut page = page;
+    #[cfg(feature = "typed-results")]
+    typed_results::project_listing(_handler, &mut page, _version)?;
+    Ok(ServerResult::ListToolsResult(page))
 }
 
 impl<H: ServerHandler> Service<RoleServer> for H {
@@ -313,36 +351,19 @@ impl<H: ServerHandler> Service<RoleServer> for H {
                 }
             }
             ClientRequest::CallToolRequest(request) => {
-                let client_declared_tasks = context
-                    .client_capabilities()
-                    .is_some_and(|caps| caps.supports_tasks());
-                #[cfg(feature = "typed-results")]
-                let projection = typed_results::Projection::prepare(
+                dispatch_tool(
                     self,
-                    &request.params,
-                    protocol_version.as_ref(),
-                )?;
-                #[cfg(feature = "typed-results")]
-                if let Some(error) = projection.argument_error(&request.params)? {
-                    return Ok(ServerResult::TypedToolResult(error));
-                }
-                // Chained rather than `?`, so handler errors still reach the
-                // protocol-version shaping below (SEP-2164 remap).
-                self.call_tool(request.params, context)
-                    .await
-                    .and_then(|response| {
-                        reject_undeclared_task(&response, client_declared_tasks)?;
-                        #[cfg(feature = "typed-results")]
-                        if let CallToolResponse::Complete(reply) = response {
-                            return projection.complete(reply);
-                        }
-                        Ok(ServerResult::from(response))
-                    })
+                    request.params,
+                    context,
+                    |name| self.get_tool(name),
+                    |params, context| self.call_tool(params, context),
+                )
+                .await
             }
             ClientRequest::ListToolsRequest(request) => self
                 .list_tools(request.params, context)
                 .await
-                .map(ServerResult::ListToolsResult),
+                .and_then(|page| tool_listing(self, page, protocol_version.as_ref())),
             ClientRequest::CustomRequest(request) => self
                 .on_custom_request(request, context)
                 .await
@@ -403,13 +424,6 @@ impl<H: ServerHandler> Service<RoleServer> for H {
                     .map(ServerResult::ListResourcesResult)
             }
         };
-        #[cfg(feature = "typed-results")]
-        let result = result.and_then(|mut result| {
-            if let ServerResult::ListToolsResult(page) = &mut result {
-                typed_results::project_listing(self, page, protocol_version.as_ref())?;
-            }
-            Ok(result)
-        });
         shape_result_for_protocol_version(result, protocol_version.as_ref())
     }
 

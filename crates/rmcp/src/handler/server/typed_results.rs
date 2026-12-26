@@ -8,7 +8,7 @@ use super::ServerHandler;
 use crate::{
     model::{
         CallToolRequestParams, CallToolResult, ContentBlock, ErrorData, JsonObject,
-        ListToolsResult, ProtocolVersion, ResultType, ServerResult, TypedResultError,
+        ListToolsResult, ProtocolVersion, ResultType, ServerResult, Tool, TypedResultError,
         TypedToolResult,
     },
     typed_results::{PreparedTool, clean, schema::legacy_schema},
@@ -58,10 +58,10 @@ impl Projection {
         server: &impl ServerHandler,
         request: &CallToolRequestParams,
         version: Option<&ProtocolVersion>,
+        lookup: impl FnOnce(&str) -> Option<Tool>,
     ) -> Result<Self, ErrorData> {
         if version == Some(&MARCH) {
-            let tool = server
-                .get_tool(&request.name)
+            let tool = lookup(&request.name)
                 .filter(|t| t.name == request.name && t.output_schema.is_some())
                 .ok_or_else(|| ErrorData::invalid_params("tool not found", None))?;
             let tool = PreparedTool::new(&tool, server.typed_result_limits()).map_err(invalid)?;
@@ -69,8 +69,7 @@ impl Projection {
         }
         if version.is_none_or(ProtocolVersion::has_initialize)
             && server.supported_protocol_versions().contains(&MARCH)
-            && server
-                .get_tool(&request.name)
+            && lookup(&request.name)
                 .and_then(|t| t.output_schema)
                 .is_some_and(|s| wrap(&s))
         {

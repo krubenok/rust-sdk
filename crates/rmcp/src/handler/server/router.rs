@@ -4,8 +4,8 @@ use prompt::{IntoPromptRoute, PromptRoute};
 use tool::{IntoToolRoute, ToolRoute};
 
 use super::{
-    ServerHandler, common::reject_cursor, reject_undeclared_task,
-    shape_result_for_protocol_version, validate_request_meta,
+    ServerHandler, common::reject_cursor, dispatch_tool, shape_result_for_protocol_version,
+    tool_listing, validate_request_meta,
 };
 use crate::{
     RoleServer, Service,
@@ -153,22 +153,22 @@ where
                     || !self.tool_router.transparent_when_not_found
                 {
                     validate_request_meta(self, &context, false)?;
-                    let client_declared_tasks = context
-                        .client_capabilities()
-                        .is_some_and(|caps| caps.supports_tasks());
-                    let tool_call_context = crate::handler::server::tool::ToolCallContext::new(
+                    let result = dispatch_tool(
                         self.service.as_ref(),
                         request.params,
                         context,
-                    );
-                    let result =
-                        self.tool_router
-                            .call(tool_call_context)
-                            .await
-                            .and_then(|response| {
-                                reject_undeclared_task(&response, client_declared_tasks)?;
-                                Ok(ServerResult::from(response))
-                            });
+                        |name| self.tool_router.get(name).cloned(),
+                        |params, context| {
+                            self.tool_router.call(
+                                crate::handler::server::tool::ToolCallContext::new(
+                                    self.service.as_ref(),
+                                    params,
+                                    context,
+                                ),
+                            )
+                        },
+                    )
+                    .await;
                     shape_result_for_protocol_version(result, protocol_version.as_ref())
                 } else {
                     self.service
@@ -179,12 +179,12 @@ where
             ClientRequest::ListToolsRequest(request) => {
                 validate_request_meta(self, &context, false)?;
                 reject_cursor(request.params.as_ref())?;
-                let tools = self.tool_router.list_all();
+                let page = ListToolsResult {
+                    tools: self.tool_router.list_all(),
+                    ..Default::default()
+                };
                 shape_result_for_protocol_version(
-                    Ok(ServerResult::ListToolsResult(ListToolsResult {
-                        tools,
-                        ..Default::default()
-                    })),
+                    tool_listing(self.service.as_ref(), page, protocol_version.as_ref()),
                     protocol_version.as_ref(),
                 )
             }

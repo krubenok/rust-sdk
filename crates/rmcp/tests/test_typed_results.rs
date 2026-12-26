@@ -81,7 +81,10 @@ impl ServerHandler for Catalog {
 
 type Client = RunningService<RoleClient, ClientConfig>;
 
-async fn connect(server: impl ServerHandler, mode: ClientLifecycleMode) -> Client {
+async fn connect(
+    server: impl rmcp::Service<rmcp::RoleServer>,
+    mode: ClientLifecycleMode,
+) -> Client {
     let (read, write) = tokio::io::duplex(8192);
     tokio::task::spawn_local(async move {
         server.serve(read).await.unwrap().waiting().await.unwrap();
@@ -356,4 +359,26 @@ async fn stateless_http_projects_each_request_on_the_negotiated_revision() {
     }
     stop.cancel();
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn manual_router_uses_its_own_tool_definition() {
+    use rmcp::handler::server::router::{Router, tool::ToolRoute};
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            // The router overrides Catalog::rows, whose schema is an array.
+            let definition = Tool::new("rows", "", object!({"type":"object"}))
+                .with_raw_output_schema(Arc::new(object!({"type":"boolean"})));
+            let router = Router::new(Catalog::default())
+                .with_tool(ToolRoute::new_dyn(definition, |_| {
+                    Box::pin(async { Ok(CallToolResult::structured(json!(false)).into()) })
+                }));
+            let client = connect(router, ClientLifecycleMode::auto()).await;
+            let reply = client.call_tool_typed(call("rows")).await.unwrap();
+            assert_eq!(reply.result_schema["type"], "boolean");
+            assert_eq!(reply.result, false);
+            client.cancel().await.unwrap();
+        })
+        .await;
 }
