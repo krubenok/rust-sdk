@@ -235,8 +235,9 @@ impl Schema {
         let mut index = Index::default();
         index.inspect(doc, &root, limits)?;
         let registry = if input { &*INPUTS } else { &*RESULTS };
+        let document = Value::Object(doc.clone());
         let mut builder = registry
-            .add(ROOT, Value::Object(doc.clone()))
+            .add(ROOT, &document)
             .map_err(|_| INVALID)?
             .draft(Draft::Draft202012);
         if let Some(output) = pinned {
@@ -277,7 +278,8 @@ impl Schema {
             .with_pattern_options(
                 PatternOptions::fancy_regex().backtrack_limit(limits.max_pattern_backtracks),
             )
-            .build_at(ROOT, "")
+            .with_base_uri(ROOT)
+            .build(&document)
             .map_err(|_| INVALID)?;
         Ok(Self {
             validator,

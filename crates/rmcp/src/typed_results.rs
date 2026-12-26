@@ -95,7 +95,9 @@ impl PreparedTool {
             };
         }
         let mut validate = |schema: &Schema, name| {
-            if render && result.has_media && schema.has_blocks {
+            // A runtime pointer can reach a block in a named discovery
+            // document's $defs, even if the runtime schema has no MCP URN.
+            if render && result.has_media && (schema.has_blocks || self.validator.has_blocks) {
                 // Only paths matched by the immutable MCP definitions become
                 // attachments. A domain record may have a "type" field too.
                 let evaluation = schema.validator.evaluate(&reply.result);

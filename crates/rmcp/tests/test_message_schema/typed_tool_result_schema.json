@@ -1,0 +1,37 @@
+{
+  "description": "The completed, host-facing `tools/call` envelope. The program receives\n`result` alone. The schema and metadata are for the host.\n\nThe `result` field is required even when its value is JSON `null`. Use the\nclient's tool methods to validate both schemas before consuming a response.",
+  "type": "object",
+  "properties": {
+    "_meta": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/MetaObject"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "isError": {
+      "type": "boolean"
+    },
+    "result": true,
+    "resultSchema": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "resultType": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/ResultType"
+        }
+      ],
+      "default": "complete"
+    }
+  },
+  "additionalProperties": true,
+  "required": [
+    "result",
+    "resultSchema"
+  ]
+}

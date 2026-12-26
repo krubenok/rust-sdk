@@ -218,3 +218,22 @@ fn base64_is_checked_only_for_mcp_blocks_in_both_directions() {
         json!({"result":{"type":"image","mimeType":"image/png","data":large},"resultSchema":{}});
     validate(&mixed, response).unwrap();
 }
+
+#[test]
+fn chat_follows_runtime_references_into_pinned_media_definitions() {
+    let tool = tool(
+        object!({
+            "$id":"urn:example:report",
+            "$defs":{"Picture":{"$ref":"urn:mcp:image"}}
+        }),
+        Limits::default(),
+    )
+    .unwrap();
+    let mut response: TypedToolResult = serde_json::from_value(json!({
+        "result":{"photo":{"type":"image","data":"YQ==","mimeType":"image/png"}},
+        "resultSchema":{"properties":{"photo":{"$ref":"urn:example:report#/$defs/Picture"}}}
+    }))
+    .unwrap();
+    tool.validate(&mut response, true).unwrap();
+    assert!(response.block_paths.iter().any(|path| path == "/photo"));
+}
