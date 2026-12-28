@@ -35,6 +35,7 @@ features = [
   "server-side-http",
   "skill-digest",
   "tower",
+  "typed-results",
   "transport-async-rw",
   "transport-child-process",
   "transport-io",
@@ -71,6 +72,10 @@ jsonwebtoken = { version = "12", optional = true, features = ["aws_lc_rs"] }
 
 # for auto generate schema
 schemars = { version = "1.0", optional = true }
+
+# Offline JSON Schema 2020-12 validation. Never enable HTTP or file retrieval.
+# 0.67 requires 64-bit atomics, unavailable on armv5te.
+jsonschema = { version = "0.66.1", default-features = false, optional = true }
 
 # for image encoding
 base64 = { version = "0.23", optional = true }
@@ -144,6 +149,8 @@ client = ["dep:serde_path_to_error", "dep:tokio-stream"]
 server = ["transport-async-rw", "schemars", "dep:pastey", "uuid"]
 macros = ["dep:rmcp-macros", "dep:pastey"]
 elicitation = ["dep:url"]
+# SEP-3676 (2027-03-30). Serving this revision also requires explicit version selection.
+typed-results = ["dep:jsonschema", "schemars"]
 
 # SEP-2322 requestState integrity helper (HMAC-SHA256 seal/open codec)
 request-state = ["dep:hmac", "dep:sha2", "dep:zeroize", "base64"]
@@ -601,3 +608,8 @@ required-features = ["transport-streamable-http-client-unix-socket"]
 name = "test_session_close_inflight"
 required-features = ["server", "transport-streamable-http-server"]
 path = "tests/test_session_close_inflight.rs"
+
+[[test]]
+name = "test_typed_results"
+required-features = ["typed-results", "client", "server", "macros"]
+path = "tests/test_typed_results.rs"

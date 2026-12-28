@@ -85,6 +85,14 @@ pub enum ServiceError {
     TransportClosed,
     #[error("Unexpected response type")]
     UnexpectedResponse,
+    /// An execution failure from a tool, distinct from a JSON-RPC failure.
+    #[cfg(all(feature = "typed-results", feature = "client"))]
+    #[error("tool execution failed: {0}")]
+    ToolExecution(String),
+    /// A malformed typed reply, an invalid schema or a local validation limit.
+    #[cfg(all(feature = "typed-results", feature = "client"))]
+    #[error(transparent)]
+    TypedResult(#[from] crate::model::TypedResultError),
     /// A fallback `CustomResult` could not be decoded as the expected result.
     /// A result already decoded as a different known variant yields `UnexpectedResponse`.
     #[cfg(feature = "client")]
@@ -207,6 +215,11 @@ pub trait ServiceRole: std::fmt::Debug + Send + Sync + 'static + Copy + Clone {
     }
     #[doc(hidden)]
     fn peer_cancels_subscriptions(_peer: &Peer<Self>) -> bool {
+        false
+    }
+    #[cfg(all(feature = "typed-results", feature = "client"))]
+    #[doc(hidden)]
+    fn is_tool_call(_request: &Self::Req) -> bool {
         false
     }
     #[doc(hidden)]
@@ -351,6 +364,16 @@ pub type RxJsonRpcMessage<R> = JsonRpcMessage<
     <R as ServiceRole>::PeerNot,
 >;
 
+fn default_versions<R: ServiceRole>() -> Cow<'static, [ProtocolVersion]> {
+    // Clients select a revision via their configured lifecycle. Servers
+    // explicitly advertise unreleased revisions after reviewing their tools.
+    Cow::Borrowed(if R::IS_CLIENT {
+        ProtocolVersion::KNOWN_VERSIONS
+    } else {
+        ProtocolVersion::known_up_to(&ProtocolVersion::LATEST)
+    })
+}
+
 #[cfg(not(feature = "local"))]
 pub trait Service<R: ServiceRole>: Send + Sync + 'static {
     fn handle_request(
@@ -375,7 +398,7 @@ pub trait Service<R: ServiceRole>: Send + Sync + 'static {
     ///
     /// [`ServerHandler::supported_protocol_versions`]: crate::handler::server::ServerHandler::supported_protocol_versions
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
-        Cow::Borrowed(ProtocolVersion::KNOWN_VERSIONS)
+        default_versions::<R>()
     }
 }
 
@@ -396,7 +419,7 @@ pub trait Service<R: ServiceRole>: 'static {
     ///
     /// See the non-`local` variant of this trait for details.
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
-        Cow::Borrowed(ProtocolVersion::KNOWN_VERSIONS)
+        default_versions::<R>()
     }
 }
 
@@ -496,7 +519,7 @@ pub trait DynService<R: ServiceRole>: Send + Sync {
     fn get_info(&self) -> R::Info;
     /// See [`Service::supported_protocol_versions`].
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
-        Cow::Borrowed(ProtocolVersion::KNOWN_VERSIONS)
+        default_versions::<R>()
     }
 }
 
@@ -515,7 +538,7 @@ pub trait DynService<R: ServiceRole> {
     fn get_info(&self) -> R::Info;
     /// See [`Service::supported_protocol_versions`].
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
-        Cow::Borrowed(ProtocolVersion::KNOWN_VERSIONS)
+        default_versions::<R>()
     }
 }
 
@@ -640,6 +663,8 @@ struct PeerState<T, N> {
     responses: std::sync::Mutex<HashMap<RequestId, PendingResponse<T>>>,
     subscription_channels: std::sync::RwLock<SubscriptionChannelMap<N>>,
     timeout_cancellation_semaphore: OnceLock<Arc<Semaphore>>,
+    #[cfg(all(feature = "typed-results", feature = "client"))]
+    typed_result_limits: std::sync::RwLock<crate::model::TypedResultLimits>,
 }
 
 impl<T, N> PeerState<T, N> {
@@ -648,6 +673,8 @@ impl<T, N> PeerState<T, N> {
             responses: Default::default(),
             subscription_channels: Default::default(),
             timeout_cancellation_semaphore: OnceLock::new(),
+            #[cfg(all(feature = "typed-results", feature = "client"))]
+            typed_result_limits: Default::default(),
         }
     }
 
@@ -1253,6 +1280,20 @@ impl<R: ServiceRole> Peer<R> {
         request: R::Req,
         options: PeerRequestOptions,
     ) -> Result<RequestHandle<R>, ServiceError> {
+        // Generic requests cannot pin a discovery schema or validate the
+        // terminal result across input rounds. Fail before dispatch.
+        #[cfg(all(feature = "typed-results", feature = "client"))]
+        if R::is_tool_call(&request)
+            && self
+                .client_request_metadata
+                .get()
+                .is_some_and(|m| m.protocol_version == ProtocolVersion::V_2027_03_30)
+        {
+            return Err(crate::model::TypedResultError::Invalid(
+                "use call_tool, call_tool_typed or call_tool_value for typed results",
+            )
+            .into());
+        }
         self.send_request_with_option_and_subscription(request, options, None)
             .await
     }

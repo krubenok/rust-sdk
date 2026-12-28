@@ -22,6 +22,7 @@ rmcp = { path = "../crates/rmcp", features = [
     "auth-enterprise-managed",
     "request-state",
     "skill-digest",
+    "typed-results",
     "transport-streamable-http-server",
     "transport-streamable-http-client-reqwest",
 ] }

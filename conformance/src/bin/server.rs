@@ -21,6 +21,8 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tracing_subscriber::EnvFilter;
 
+mod typed_results;
+
 // Small base64-encoded 1x1 red PNG
 const TEST_IMAGE_DATA: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==";
 // Small base64-encoded WAV (silence)
@@ -1926,13 +1928,21 @@ async fn main() -> anyhow::Result<()> {
     let config = StreamableHttpServerConfig::default()
         .with_allowed_origins([format!("http://{bind_addr}")])
         .enforce_origin_validation();
+    let typed = typed_results::TypedTools::new();
+    let typed_service = StreamableHttpService::new(
+        move || Ok(typed.clone()),
+        LocalSessionManager::default().into(),
+        config.clone(),
+    );
     let service = StreamableHttpService::new(
         move || Ok(server.clone()),
         LocalSessionManager::default().into(),
         config,
     );
 
-    let router = axum::Router::new().route_service("/mcp", service);
+    let router = axum::Router::new()
+        .route_service("/mcp", service)
+        .route_service("/typed", typed_service);
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     tracing::info!("Conformance server listening on http://{}/mcp", bind_addr);

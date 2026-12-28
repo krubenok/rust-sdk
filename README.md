@@ -286,6 +286,108 @@ impl ServerHandler for Calculator {}
 
 See [`crates/rmcp-macros`](crates/rmcp-macros/README.md) for full macro documentation.
 
+#### Typed tool results across revisions
+
+Enable the `typed-results` Cargo feature on the client or server to use
+[SEP-3676](https://github.com/modelcontextprotocol/modelcontextprotocol/pull/3676).
+The target revision is `2027-03-30`. The default server still advertises
+released revisions only. To opt in, review the domain values exposed by your
+tools and include the target revision in `supported_protocol_versions`.
+
+```rust,ignore
+use std::borrow::Cow;
+use rmcp::{Json, ServerHandler, model::ProtocolVersion, tool, tool_handler, tool_router};
+
+#[derive(Clone)]
+struct Catalog;
+
+#[tool_router]
+impl Catalog {
+    #[tool]
+    fn tags(&self) -> Json<Vec<String>> {
+        Json(vec!["daily".into(), "stable".into()])
+    }
+}
+
+#[tool_handler]
+impl ServerHandler for Catalog {
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Cow::Borrowed(ProtocolVersion::KNOWN_VERSIONS)
+    }
+}
+```
+
+`Json<T>` supplies the discovery schema and the return value. The SDK chooses
+the encoding for each request over stdio or Streamable HTTP.
+
+| Revision | `tags` discovery | Completed call |
+| --- | --- | --- |
+| `2027-03-30` | Array of strings | `result` holds the array and `resultSchema` describes it |
+| `2026-07-28` | Array of strings | `structuredContent` holds the array, with text in `content` |
+| Earlier object-only revisions | Object with required `result` | `structuredContent` holds `{"result":["daily","stable"]}`, with text in `content` |
+
+The adapter keeps object outputs as objects. It inlines the MCP block schemas
+for older clients. On the target revision, tools without an `outputSchema`
+are hidden. Use `Json<String>` for a text tool and `Json<()>` for a null result.
+A manual `ServerHandler` must implement `get_tool` with the same definitions
+as `list_tools`. The generated router does this for you.
+
+For a dynamic tool, specify its stable discovery schema and supply a more
+precise schema at runtime. A formatter can customize the earlier text mirror
+or return rich content. It runs only for earlier peers.
+
+```rust,ignore
+use std::sync::Arc;
+use rmcp::{model::{CallToolResult, ContentBlock}, object, tool};
+
+#[tool(output_schema = Arc::new(object!({})))]
+fn rows(&self) -> CallToolResult {
+    CallToolResult::structured(serde_json::json!([]))
+        .with_result_schema(object!({"type":"array", "items":{"type":"integer"}}))
+        .with_legacy_content(|_| vec![ContentBlock::text("No rows")])
+}
+```
+
+On the client, `ClientLifecycleMode::auto()` prefers typed results, then
+`2026-07-28`, and supports the older initialize fallback. Use
+`ClientLifecycleMode::Discover` with a single preferred revision to require it.
+
+```rust,ignore
+use rmcp::{ClientLifecycleMode, ClientServiceExt, model::{CallToolRequestParams, ClientConfig}};
+
+let client = ClientConfig::default()
+    .serve_with_lifecycle(transport, ClientLifecycleMode::auto())
+    .await?;
+let value = client.call_tool_value(CallToolRequestParams::new("tags")).await?;
+```
+
+- `call_tool_value` returns a native JSON value and surfaces execution errors as
+  `ServiceError::ToolExecution`. Earlier replies retain their structured value,
+  including any object wrapper. Without one the client returns a single text
+  string verbatim or an array of blocks.
+- `call_tool_typed` requires the target revision and returns the validated
+  envelope to the host. `call_tool_value_with_schema` pairs the program value
+  with its runtime schema. Keep schemas and host metadata out of model input.
+- `call_tool` prepares a chat view with decoded strings and schema-identified
+  media attachments. Only pass approved content to the model.
+
+`urn:mcp:content-block` is closed for the negotiated revision. To include a custom
+chart, declare a separate `items.anyOf` branch for `example/chart`. Both schemas
+must accept every item or the client rejects the entire result. `call_tool_value`
+preserves the chart as JSON data and `call_tool` includes it in the chat text.
+If your UI hides it, flag the position and type locally and avoid replaying the call.
+
+The typed client pins the discovery schema through all input rounds. Use
+`call_tool_value_with_definition(params, &tool)` or
+`call_tool_typed_with_definition(params, &tool)` to reuse a current definition
+from the same connection and authorization context. Refresh after listing or identity
+changes. Both peers resolve JSON Schema references offline and validate a
+successful value against both schemas. A validation failure never triggers a
+retry. Use `ServerHandler::typed_result_limits` or
+`client.set_typed_result_limits(...)` to configure validation budgets.
+Result size caps are optional and independent of transport limits. A local
+`TypedResultError::ResourceLimit` leaves the value undelivered.
+
 #### Tool result content types
 
 Beyond a plain `String`, tools can return images, audio, embedded resources, and

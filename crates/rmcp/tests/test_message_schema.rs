@@ -128,11 +128,36 @@ mod tests {
             discover_result["properties"].get("serverInfo").is_none(),
             "DiscoverResult serverInfo belongs in namespaced _meta"
         );
-        let schema_str = serde_json::to_string_pretty(&schema).expect("Failed to serialize schema");
+        // Snapshot the optional definition separately so both feature sets
+        // continue to check the same released message schema.
+        #[cfg(feature = "typed-results")]
+        let schema_value = {
+            let mut message = schema_value;
+            let definitions = message["definitions"].as_object_mut().unwrap();
+            let typed = definitions.remove("TypedToolResult").unwrap();
+            compare_schemas(
+                "TypedToolResult",
+                &serde_json::to_string_pretty(&typed).unwrap(),
+                "tests/test_message_schema/typed_tool_result_schema.json",
+            );
+            let variants = definitions.get_mut("ServerResult").unwrap()["anyOf"]
+                .as_array_mut()
+                .unwrap();
+            // Decode typed errors before the permissive legacy result.
+            let legacy = variants
+                .iter()
+                .position(|v| v["$ref"] == "#/definitions/CallToolResult")
+                .unwrap();
+            assert_eq!(
+                variants.remove(legacy - 1),
+                serde_json::json!({"$ref":"#/definitions/TypedToolResult"})
+            );
+            message
+        };
 
         compare_schemas(
             "ServerJsonRpcMessage",
-            &schema_str,
+            &serde_json::to_string_pretty(&schema_value).expect("Failed to serialize schema"),
             "tests/test_message_schema/server_json_rpc_message_schema.json",
         );
     }

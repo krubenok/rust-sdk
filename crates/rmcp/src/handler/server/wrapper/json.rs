@@ -19,6 +19,11 @@ use crate::{
 /// `Option<S>`, tagged enums) is listed without `outputSchema` for peers
 /// before `2026-07-28`. Non-object values also lose `structuredContent` and
 /// reach those peers through the text block.
+///
+/// With `typed-results` and an explicitly enabled `2027-03-30` revision,
+/// return `Json<T>` for any JSON value. The SDK sends one validated value on
+/// that revision and wraps non-object types in `{"result": value}` for peers
+/// whose revision requires structured content to be an object.
 #[expect(clippy::exhaustive_structs, reason = "intentionally exhaustive")]
 pub struct Json<T>(pub T);
 
@@ -43,6 +48,18 @@ impl<T: Serialize + JsonSchema + 'static> IntoCallToolResult for Json<T> {
             )
         })?;
 
+        // Avoid creating a duplicate text mirror when the wire carries only
+        // the native value.
+        #[cfg(feature = "typed-results")]
+        if crate::service::originating_protocol_version()
+            == Some(crate::model::ProtocolVersion::V_2027_03_30)
+        {
+            return Ok(CallToolResult {
+                structured_content: Some(value),
+                ..Default::default()
+            }
+            .into());
+        }
         Ok(CallToolResult::structured(value).into())
     }
 }

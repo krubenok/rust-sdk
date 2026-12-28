@@ -21,6 +21,7 @@ For **getting started**, **usage guides**, and **full MCP feature documentation*
 |---------|-------------|---------|
 | `server` | Server functionality and the tool system | ✅ |
 | `client` | Client functionality | |
+| `typed-results` | [SEP-3676 typed tool results across revisions](../../README.md#typed-tool-results-across-revisions), including offline schema validation | |
 | `macros` | `#[tool]` / `#[prompt]` macros (re-exports [`rmcp-macros`](../rmcp-macros)) | ✅ |
 | `schemars` | JSON Schema generation for tool definitions | |
 | `chrono` | `chrono::DateTime` arguments for `Annotations::for_resource` and `with_timestamp`, and schemars' `chrono04` support | ✅ |

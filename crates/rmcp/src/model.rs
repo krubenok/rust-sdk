@@ -21,6 +21,8 @@ mod serde_impl;
 mod skill;
 mod task;
 mod tool;
+#[cfg(feature = "typed-results")]
+mod typed_result;
 pub use annotated::*;
 pub use capabilities::*;
 pub use content::*;
@@ -37,6 +39,8 @@ use serde_json::Value;
 pub use skill::*;
 pub use task::*;
 pub use tool::*;
+#[cfg(feature = "typed-results")]
+pub use typed_result::*;
 
 /// A JSON object type alias for convenient handling of JSON data.
 ///
@@ -166,13 +170,16 @@ impl std::fmt::Display for ProtocolVersion {
 }
 
 impl ProtocolVersion {
+    /// Target revision for unified typed tool results (SEP-3676).
+    #[cfg(feature = "typed-results")]
+    pub const V_2027_03_30: Self = Self(Cow::Borrowed("2027-03-30"));
     pub const V_2026_07_28: Self = Self(Cow::Borrowed("2026-07-28"));
     pub const V_2025_11_25: Self = Self(Cow::Borrowed("2025-11-25"));
     pub const V_2025_06_18: Self = Self(Cow::Borrowed("2025-06-18"));
     pub const V_2025_03_26: Self = Self(Cow::Borrowed("2025-03-26"));
     pub const V_2024_11_05: Self = Self(Cow::Borrowed("2024-11-05"));
 
-    /// The newest protocol version known to this SDK.
+    /// The newest released protocol version supported by default.
     pub const LATEST: Self = Self::V_2026_07_28;
 
     /// First protocol version that requires SEP-2243 standard HTTP headers.
@@ -207,6 +214,8 @@ impl ProtocolVersion {
         Self::V_2025_06_18,
         Self::V_2025_11_25,
         Self::V_2026_07_28,
+        #[cfg(feature = "typed-results")]
+        Self::V_2027_03_30,
     ];
 
     /// Returns the string representation of this protocol version.
@@ -291,6 +300,8 @@ impl<'de> Deserialize<'de> for ProtocolVersion {
             "2025-06-18" => return Ok(ProtocolVersion::V_2025_06_18),
             "2025-11-25" => return Ok(ProtocolVersion::V_2025_11_25),
             "2026-07-28" => return Ok(ProtocolVersion::V_2026_07_28),
+            #[cfg(feature = "typed-results")]
+            "2027-03-30" => return Ok(ProtocolVersion::V_2027_03_30),
             _ => {}
         }
         Ok(ProtocolVersion(Cow::Owned(s)))
@@ -4264,6 +4275,11 @@ pub struct CallToolResult {
     /// distinct from an absent field.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub structured_content: Option<Value>,
+    /// Runtime schema for a completed typed call. This field is local to the
+    /// handler or client. Only [`TypedToolResult`] puts it on the wire.
+    #[cfg(feature = "typed-results")]
+    #[serde(skip)]
+    pub result_schema: Option<Arc<JsonObject>>,
     /// Whether this result represents an error condition
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_error: Option<bool>,
@@ -4325,6 +4341,8 @@ impl<'de> Deserialize<'de> for CallToolResult {
             result_type: helper.result_type,
             content: helper.content.unwrap_or_default(),
             structured_content: helper.structured_content,
+            #[cfg(feature = "typed-results")]
+            result_schema: None,
             is_error: helper.is_error,
             meta: helper.meta,
         })
@@ -4337,6 +4355,8 @@ impl Default for CallToolResult {
             result_type: Some(ResultType::COMPLETE),
             content: Vec::new(),
             structured_content: None,
+            #[cfg(feature = "typed-results")]
+            result_schema: None,
             is_error: None,
             meta: None,
         }
@@ -4350,6 +4370,8 @@ impl CallToolResult {
             result_type: Some(ResultType::COMPLETE),
             content,
             structured_content: None,
+            #[cfg(feature = "typed-results")]
+            result_schema: None,
             is_error: Some(false),
             meta: None,
         }
@@ -4408,6 +4430,8 @@ impl CallToolResult {
             result_type: Some(ResultType::COMPLETE),
             content,
             structured_content: None,
+            #[cfg(feature = "typed-results")]
+            result_schema: None,
             is_error: Some(true),
             meta: None,
         }
@@ -4431,6 +4455,8 @@ impl CallToolResult {
             result_type: Some(ResultType::COMPLETE),
             content: vec![ContentBlock::text(value.to_string())],
             structured_content: Some(value),
+            #[cfg(feature = "typed-results")]
+            result_schema: None,
             is_error: Some(false),
             meta: None,
         }
@@ -4458,6 +4484,8 @@ impl CallToolResult {
             result_type: Some(ResultType::COMPLETE),
             content: vec![ContentBlock::text(value.to_string())],
             structured_content: Some(value),
+            #[cfg(feature = "typed-results")]
+            result_schema: None,
             is_error: Some(true),
             meta: None,
         }
@@ -4995,8 +5023,8 @@ macro_rules! ts_union {
     (@declare_variant $U:ident { $($declared:tt)* } {$(|)? box $V:ident $($rest:tt)*}) => {
         ts_union!(@declare_variant $U { $($declared)* $V(Box<$V>), }  {$($rest)*});
     };
-    (@declare_variant $U:ident { $($declared:tt)* } {$(|)? $V:ident $($rest:tt)*}) => {
-        ts_union!(@declare_variant $U { $($declared)* $V($V), } {$($rest)*});
+    (@declare_variant $U:ident { $($declared:tt)* } {$(|)? $(#[$attr:meta])* $V:ident $($rest:tt)*}) => {
+        ts_union!(@declare_variant $U { $($declared)* $(#[$attr])* $V($V), } {$($rest)*});
     };
     (@declare_variant $U:ident { $($declared:tt)* }  { ; }) => {
         ts_union!(@declare_end $U { $($declared)* } );
@@ -5019,7 +5047,8 @@ macro_rules! ts_union {
         }
         ts_union!(@impl_from $U {$($rest)*});
     };
-    (@impl_from $U: ident {$(|)? $V:ident $($rest:tt)*}) => {
+    (@impl_from $U: ident {$(|)? $(#[$attr:meta])* $V:ident $($rest:tt)*}) => {
+        $(#[$attr])*
         impl From<$V> for $U {
             fn from(value: $V) -> Self {
                 $U::$V(value)
@@ -5193,6 +5222,9 @@ ts_union!(
     | ElicitResult
     | CreateTaskResult
     | GetTaskResult
+    // Typed execution errors also have isError, which the older, permissive
+    // CallToolResult deserializer would otherwise accept on its own.
+    | #[cfg(feature = "typed-results")] TypedToolResult
     | CallToolResult
     | InputRequiredResult
     // TaskAckResult must come after CallToolResult/InputRequiredResult in this
@@ -5531,7 +5563,7 @@ mod tests {
     #[test]
     fn known_up_to_the_newest_version_yields_every_known_version() {
         assert_eq!(
-            ProtocolVersion::known_up_to(&ProtocolVersion::V_2026_07_28),
+            ProtocolVersion::known_up_to(ProtocolVersion::KNOWN_VERSIONS.last().unwrap()),
             ProtocolVersion::KNOWN_VERSIONS
         );
     }

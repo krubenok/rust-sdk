@@ -1081,6 +1081,49 @@ fn preferred_protocol_versions() -> Vec<ProtocolVersion> {
     preferred_versions
 }
 
+/// Report only what a program using the public SEP-3676 client API observes.
+async fn run_typed_results_client(server_url: &str) -> anyhow::Result<()> {
+    let client = BasicClientHandler
+        .serve_with_lifecycle(
+            StreamableHttpClientTransport::from_uri(server_url),
+            ClientLifecycleMode::Discover {
+                preferred_versions: vec![ProtocolVersion::V_2027_03_30],
+            },
+        )
+        .await?;
+
+    let mut outcomes = JsonObject::new();
+    for tool in client.list_all_tools().await? {
+        if tool.name == "report" {
+            continue;
+        }
+        let call = CallToolRequestParams::new(tool.name.clone());
+        let value = match client.call_tool_value_with_definition(call, &tool).await {
+            Ok(value) => value,
+            Err(rmcp::ServiceError::ToolExecution(_)) => json!("tool-error"),
+            Err(
+                rmcp::ServiceError::TypedResult(TypedResultError::Invalid(_))
+                | rmcp::ServiceError::ResponseDecode { .. }
+                | rmcp::ServiceError::UnexpectedResponse,
+            ) => json!("rejected"),
+            Err(error) => return Err(error.into()),
+        };
+        outcomes.insert(tool.name.into_owned(), value);
+    }
+
+    // The fixture changes this definition while the first call is paused.
+    // Leave out the old definition so the SDK rediscovers it on the next call.
+    let refreshed = client
+        .call_tool_value(CallToolRequestParams::new("pin"))
+        .await?;
+    outcomes.insert("pinAgain".into(), refreshed);
+    client
+        .call_tool_value(CallToolRequestParams::new("report").with_arguments(outcomes))
+        .await?;
+    client.cancel().await?;
+    Ok(())
+}
+
 /// Runs scenarios through the discover lifecycle and Streamable HTTP transport.
 async fn run_discover_client(server_url: &str) -> anyhow::Result<()> {
     let preferred_versions = preferred_protocol_versions();
@@ -1168,6 +1211,7 @@ async fn run_scenario(
     match scenario {
         // Non-auth scenarios
         "initialize" => run_basic_client(server_url).await?,
+        "typed-results-client" => run_typed_results_client(server_url).await?,
         // SEP-2106: the scenario serves a tool whose schema carries a network
         // `$ref`; the check passes when the client lists tools without
         // dereferencing (fetching) that URL. A plain connect → list_tools →
