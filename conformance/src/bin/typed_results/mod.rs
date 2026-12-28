@@ -39,6 +39,17 @@ impl TypedTools {
                     "required": ["enabled", "audience"]
                 }),
             ),
+            echo(
+                "typed_custom",
+                "items",
+                object!({"type":"array","items":{"anyOf":[
+                    {"$ref":"urn:mcp:content-block"},
+                    {"type":"object","properties":{
+                        "type":{"const":"example/chart"},
+                        "values":{"type":"array","items":{"type":"number"}}
+                    },"required":["type","values"]}
+                ]}}),
+            ),
             echo("typed_media", "image", object!({"$ref": "urn:mcp:image"})),
             echo(
                 "typed_mixed",
@@ -100,7 +111,9 @@ impl ServerHandler for TypedTools {
             })),
             "typed_record" => CallToolResult::structured(json!({"enabled": false, "audience": "developers"})),
             "typed_media" => CallToolResult::structured(args.remove("image").unwrap_or_default()),
-            "typed_mixed" => CallToolResult::structured(args.remove("items").unwrap_or_default()),
+            "typed_mixed" | "typed_custom" => {
+                CallToolResult::structured(args.remove("items").unwrap_or_default())
+            }
             _ => return Err(ErrorData::invalid_params("Unknown tool", None)),
         };
         Ok(reply.into())

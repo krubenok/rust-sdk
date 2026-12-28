@@ -371,6 +371,12 @@ let value = client.call_tool_value(CallToolRequestParams::new("tags")).await?;
 - `call_tool` prepares a chat view with decoded strings and schema-identified
   media attachments. Only pass approved content to the model.
 
+`urn:mcp:content-block` is closed for the negotiated revision. To include a custom
+chart, declare a separate `items.anyOf` branch for `example/chart`. Both schemas
+must accept every item or the client rejects the entire result. `call_tool_value`
+preserves the chart as JSON data and `call_tool` includes it in the chat text.
+If your UI hides it, flag the position and type locally and avoid replaying the call.
+
 The typed client pins the discovery schema through all input rounds. Use
 `call_tool_value_with_definition(params, &tool)` or
 `call_tool_typed_with_definition(params, &tool)` to reuse a current definition

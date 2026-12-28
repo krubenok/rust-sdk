@@ -59,6 +59,14 @@ impl Catalog {
             .with_meta(Some(object!({"example.com/ui":"private"}).into()))
     }
 
+    #[tool(output_schema = Arc::new(object!({"type":"array","items":{"anyOf":[
+        {"$ref":"urn:mcp:content-block"},
+        {"type":"object","properties":{"type":{"const":"example/chart"}},"required":["type"]}
+    ]}})))]
+    fn chart(&self) -> CallToolResult {
+        CallToolResult::structured(json!(["Summary", {"type":"example/chart","values":[1,2]}]))
+    }
+
     #[tool(output_schema = Arc::new(object!({"type":"array","items":{"$ref":"urn:mcp:content-block"}})))]
     fn media(&self) -> CallToolResult {
         CallToolResult::structured(json!([
@@ -187,6 +195,12 @@ async fn host_program_and_chat_views_preserve_only_their_own_data() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let client = connect(Catalog::default(), ClientLifecycleMode::auto()).await;
+            let chart = client.call_tool(call("chart")).await.unwrap();
+            assert_eq!(chart.content.len(), 1);
+            assert_eq!(
+                serde_json::from_str::<Value>(&chart.content[0].as_text().unwrap().text).unwrap(),
+                json!(["Summary", {"type":"example/chart","values":[1,2]}])
+            );
             let (value, runtime) = client
                 .call_tool_value_with_schema(call("media"))
                 .await

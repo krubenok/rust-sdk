@@ -220,6 +220,25 @@ fn base64_is_checked_only_for_mcp_blocks_in_both_directions() {
 }
 
 #[test]
+fn a_custom_item_must_match_both_schemas_before_delivery() {
+    let closed = object!({"type":"array","items":{"$ref":"urn:mcp:content-block"}});
+    let extended = object!({"type":"array","items":{"anyOf":[
+        {"$ref":"urn:mcp:content-block"},
+        {"type":"object","properties":{"type":{"const":"example/chart"}},"required":["type"]}
+    ]}});
+    let value = json!(["Summary", {"type":"example/chart","values":[1,2]}]);
+    let closed_tool = tool(closed.clone(), Limits::default()).unwrap();
+    let custom_tool = tool(extended.clone(), Limits::default()).unwrap();
+    let wire = json!({"result":value,"resultSchema":extended});
+    assert!(validate(&closed_tool, wire.clone()).is_err());
+    assert!(validate(&custom_tool, json!({"result":value,"resultSchema":closed})).is_err());
+    let mut reply: TypedToolResult = serde_json::from_value(wire).unwrap();
+    custom_tool.validate(&mut reply, true).unwrap();
+    assert!(reply.block_paths.is_empty());
+    assert_eq!(reply.result, value);
+}
+
+#[test]
 fn chat_follows_runtime_references_into_pinned_media_definitions() {
     let tool = tool(
         object!({
